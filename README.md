@@ -31,7 +31,7 @@ Shard by `hash(normalized_key)` so each key lives on exactly one shard — turni
 - **Edge (stateless):** gateway + router computing `shard = hash(norm) mod N`.
 - **Fast path (bounded memory):** Bloom/cuckoo filter partitions + Redis cache & reservations.
 - **Authoritative store:** per-shard PostgreSQL, `UNIQUE(norm)`, single leader with sync-quorum replication.
-- **Coordinator:** `accounts` table (sharded by `account_id`) that drives the two-shard claim saga with an idempotency key.
+- **Coordinator:** `accounts` table (distributed by `idempotency_key`, so retries dedupe on one shard) that drives the two-shard claim saga; `account_id` is the ownership token fencing releases and compensations.
 
 Full diagrams: [`diagrams/architecture.md`](diagrams/architecture.md) and [`diagrams/signup-flow.md`](diagrams/signup-flow.md).
 

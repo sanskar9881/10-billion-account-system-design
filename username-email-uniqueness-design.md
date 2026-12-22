@@ -1,6 +1,6 @@
 # Username & Email Uniqueness at 10B Accounts — System Design
 
-**Status:** Draft for technical review
+**Status:** Final — technical review passed (review trail in `ai-history/conversation.html`)
 **Scope:** A service that, during signup, answers "is this username/email available?" in milliseconds across ~10 billion accounts, and guarantees that no two accounts ever claim the same username or email — including under concurrent, cross-shard, and cross-region load.
 
 ---
@@ -128,24 +128,31 @@ CREATE TABLE email_keys (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Account aggregate, sharded by account_id. Coordinates the two-shard claim
--- and makes retries idempotent.
+-- Claim coordinator, DISTRIBUTED BY idempotency_key (hash(idempotency_key) % N).
+-- A retry with the same key routes to the SAME shard and hits PRIMARY KEY(idempotency_key),
+-- so it replays the prior outcome instead of starting a second claim. (Distributing by
+-- account_id would NOT work: a retry would mint a new account_id, route elsewhere, and miss
+-- the dedupe constraint.) account_id is a globally-unique id (e.g. Snowflake) minted once
+-- when the PENDING row is created, and is the OWNERSHIP TOKEN that fences reservation
+-- releases and compensating deletes (see §8.1).
 CREATE TABLE accounts (
-    account_id      BIGINT PRIMARY KEY,
-    idempotency_key UUID UNIQUE NOT NULL,  -- dedupes client retries → one claim per key
+    idempotency_key UUID PRIMARY KEY,        -- distribution key; dedupes client retries
+    account_id      BIGINT UNIQUE NOT NULL,  -- globally unique (Snowflake); ownership token
     username_norm   TEXT NOT NULL,
     email_norm      TEXT NOT NULL,
-    state           TEXT NOT NULL,         -- PENDING | ACTIVE | FAILED
+    state           TEXT NOT NULL,           -- PENDING | ACTIVE | FAILED
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
+
+> **Sharding/idempotency consistency:** the three tables use different distribution keys on purpose — `username_keys` by `hash(username_norm)`, `email_keys` by `hash(email_norm)`, `accounts` by `hash(idempotency_key)`. The first two put each key on the one shard whose local `UNIQUE` is authoritative for it; the third guarantees a retried request always lands on the shard that can dedupe it. `account_id` links the key rows back to their claim and is the token that makes releases and compensations safe (below).
 
 **Normalization rules (decide once, apply everywhere):**
 - **Username:** Unicode NFKC + case-fold; optional homoglyph/confusable folding (`раypal` vs `paypal`).
 - **Email:** lowercase the domain. Be deliberate about Gmail dot/plus folding — most systems should **not** collapse these (they are distinct deliverable addresses).
 - The `UNIQUE` index is always on `norm_value`. The hash exists for even sharding and compact indexing.
 
-**Reservation key (Redis):** `resv:username:{norm}` / `resv:email:{norm}` → `{signup_id}`, `NX`, `EX 300`.
+**Reservation key (Redis):** `resv:username:{norm}` / `resv:email:{norm}` → **value = `account_id`** (the claim's ownership token), set with `NX EX 300`. The value is what makes release safe: a reservation is deleted only by a **compare-and-delete** that checks the stored value still equals this claim's `account_id` (a 3-line Lua `GET`+`DEL`-if-equal). Without that check, a slow release from an abandoned claim A could delete the reservation that claim B legitimately acquired after A's TTL expired.
 
 ---
 
@@ -160,7 +167,7 @@ flowchart TB
         RT["Router: shard = hash(norm) mod N"]
     end
 
-    COORD["Account coordinator<br/>accounts table (sharded by account_id)<br/>idempotency_key UNIQUE, state machine"]
+    COORD["Account coordinator<br/>accounts (distributed by idempotency_key)<br/>PK idempotency_key · account_id UNIQUE · state machine"]
 
     subgraph Fast["Fast path (bounded memory, per shard)"]
         BF["Bloom / Cuckoo filter partitions (~36 GB total)"]
@@ -230,15 +237,15 @@ sequenceDiagram
     alt idempotency_key already exists
         K-->>C: replay stored result (201/409) — no double claim
     else new request
-        K->>XA: SET resv:username NX EX 300
+        K->>XA: SET resv:username = account_id NX EX 300
         alt username reservation lost
             XA-->>K: nil → state=FAILED
             K-->>C: 409 username taken
         else username reserved
-            K->>XB: SET resv:email NX EX 300
+            K->>XB: SET resv:email = account_id NX EX 300
             alt email reservation lost
                 XB-->>K: nil
-                K->>XA: DEL username reservation
+                K->>XA: release resv:username (CAD owner==account_id)
                 K->>K: state=FAILED
                 K-->>C: 409 email taken
             else both reserved
@@ -250,8 +257,9 @@ sequenceDiagram
                     K->>DB: INSERT email_keys (UNIQUE)
                     alt email conflict (23505)
                         DB-->>K: conflict
-                        K->>DA: COMPENSATE: DELETE username_keys
-                        K->>XA: DEL / K->>XB: DEL reservations
+                        K->>DA: COMPENSATE DELETE username_keys WHERE account_id
+                        K->>XA: release resv:username (CAD)
+                        K->>XB: release resv:email (CAD)
                         K->>K: state=FAILED
                         K-->>C: 409 email taken
                     else both committed
@@ -277,9 +285,11 @@ sequenceDiagram
 
 Because username and email hash to **different shards**, a claim is a distributed write. It is **not** a distributed transaction — it's a saga coordinated by the `accounts` record, ordered cheap-to-expensive so most failures cost nothing durable:
 
-1. **Create `PENDING` account** keyed by `idempotency_key` (UNIQUE). A retry of the same request hits this row and **replays the prior outcome** instead of starting a second claim.
-2. **Reserve both** (Redis `NX`, TTL) *before any durable write*. If either reservation is lost, release the other and fail fast — nothing in the DB to undo.
-3. **Insert username, then email.** If the username insert conflicts, abort (no DB cleanup needed). If the **email insert conflicts after the username row is already committed**, run a **compensating `DELETE`** of the username row, release both reservations, and mark the account `FAILED`. The username is immediately free again.
+1. **Create `PENDING` account**, routed by `hash(idempotency_key)` and keyed by `PRIMARY KEY(idempotency_key)`, minting a globally-unique `account_id`. A retry of the same request routes to the same shard, hits the primary key, and **replays the prior outcome** instead of starting a second claim.
+2. **Reserve both** (Redis `SET NX EX`, **value = `account_id`**) *before any durable write*. If either reservation is lost, release the one we hold and fail fast — nothing in the DB to undo.
+3. **Insert username, then email**, each row carrying this claim's `account_id`. If the username insert conflicts, abort (no DB cleanup needed). If the **email insert conflicts after the username row is already committed**, run a **compensating delete scoped to this claim** — `DELETE FROM username_keys WHERE norm_value = $1 AND account_id = $2` — release both reservations, and mark the account `FAILED`. The username is immediately free again.
+
+**Ownership fencing (why a late release can't corrupt another claim):** every reservation release and the compensating delete are **conditional on `account_id`**. A reservation is removed only by a compare-and-delete that the stored value still equals this claim's `account_id`; the compensating `DELETE` matches `account_id` in its `WHERE`. So if claim A's TTL lapsed and claim B then took the same username, A's late release or compensation is a no-op against B's reservation and B's row — A can only ever release or delete what it still owns.
 4. On both commits, mark `ACTIVE`.
 
 **Recovery for the unknown-outcome case** (e.g. the email insert times out — committed or not?): the account stays `PENDING`. A **janitor** sweeps `PENDING` accounts past the reservation TTL and reconciles against both shards by `account_id`:

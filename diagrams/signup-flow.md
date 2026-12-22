@@ -17,15 +17,15 @@ sequenceDiagram
     alt idempotency_key already exists
         K-->>C: replay stored result (201/409) — no double claim
     else new request
-        K->>XA: SET resv:username NX EX 300
+        K->>XA: SET resv:username = account_id NX EX 300
         alt username reservation lost
             XA-->>K: nil → state=FAILED
             K-->>C: 409 username taken
         else username reserved
-            K->>XB: SET resv:email NX EX 300
+            K->>XB: SET resv:email = account_id NX EX 300
             alt email reservation lost
                 XB-->>K: nil
-                K->>XA: DEL username reservation
+                K->>XA: release resv:username (CAD owner==account_id)
                 K->>K: state=FAILED
                 K-->>C: 409 email taken
             else both reserved
@@ -37,8 +37,9 @@ sequenceDiagram
                     K->>DB: INSERT email_keys (UNIQUE)
                     alt email conflict (23505)
                         DB-->>K: conflict
-                        K->>DA: COMPENSATE: DELETE username_keys
-                        K->>XA: DEL / K->>XB: DEL reservations
+                        K->>DA: COMPENSATE DELETE username_keys WHERE account_id
+                        K->>XA: release resv:username (CAD)
+                        K->>XB: release resv:email (CAD)
                         K->>K: state=FAILED
                         K-->>C: 409 email taken
                     else both committed
@@ -56,8 +57,9 @@ sequenceDiagram
 
 - **Availability check (not shown)** is the fast advisory path — Bloom → cache → DB on the owning shard — and never writes or promises. The diagram above is the authoritative **claim**.
 - **Reserve before durable write.** Redis `SET NX EX` for both keys happens before any `INSERT`, ordered cheap-to-expensive, so most conflicts cost nothing durable and the loser of a concurrent race is rejected in <1 ms. The TTL auto-releases abandoned names.
-- **Compensation.** If the email insert conflicts *after* the username row has committed, the committed username row is deleted so the name is immediately free again.
-- **Idempotency + janitor.** The `accounts` row is keyed by a UNIQUE `idempotency_key`, so retries replay the prior outcome rather than starting a second claim. A janitor reconciles any `PENDING` account past the reservation TTL against both shards:
+- **Compensation.** If the email insert conflicts *after* the username row has committed, the committed username row is deleted so the name is immediately free again. The delete is **scoped to this claim's `account_id`** (`DELETE ... WHERE norm_value=$1 AND account_id=$2`), so it can never remove a row another claim legitimately created.
+- **Ownership fencing.** Reservation values hold the claim's `account_id`; every release is a **compare-and-delete** guarded by that value, so a late release from an abandoned claim cannot free another claim's reservation.
+- **Idempotency + janitor.** The `accounts` coordinator is **distributed by `idempotency_key`** and keyed on it, so a retry routes to the same shard and replays the prior outcome rather than starting a second claim. A janitor reconciles any `PENDING` account past the reservation TTL against both shards (by `account_id`):
 
   | Found on shard A | Found on shard B | Action |
   |---|---|---|

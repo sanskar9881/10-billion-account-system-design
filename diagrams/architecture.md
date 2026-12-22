@@ -11,7 +11,7 @@ flowchart TB
         RT["Router: shard = hash(norm) mod N"]
     end
 
-    COORD["Account coordinator<br/>accounts table (sharded by account_id)<br/>idempotency_key UNIQUE, state machine"]
+    COORD["Account coordinator<br/>accounts (distributed by idempotency_key)<br/>PK idempotency_key · account_id UNIQUE · state machine"]
 
     subgraph Fast["Fast path (bounded memory, per shard)"]
         BF["Bloom / Cuckoo filter partitions (~36 GB total)"]
@@ -40,7 +40,7 @@ flowchart TB
 
 - **Edge** is stateless and replicated across regions. The **router** normalizes the key, computes `hash(norm_value)`, and maps it to exactly one shard — and thus to that shard's Bloom partition, Redis slot, and DB leader.
 - **Fast path** holds only fixed-size structures: the Bloom/cuckoo filter partitions (~36 GB total for 2×10¹⁰ keys at 0.1% FPR) and a hot Redis cache plus the reservation keyspace. Nothing here grows with query volume.
-- **Authoritative store** is per-shard PostgreSQL. A given username and the same account's email usually live on **different shards** (A and B); the **account coordinator** ties the two writes together via a saga (see [`signup-flow.md`](signup-flow.md)).
+- **Authoritative store** is per-shard PostgreSQL. A given username and the same account's email usually live on **different shards** (A and B); the **account coordinator** — distributed by `idempotency_key` so retries dedupe on one shard — ties the two writes together via a saga (see [`signup-flow.md`](signup-flow.md)).
 - **Bloom updates flow post-commit** from each shard's CDC / logical-decoding stream, so the filter is a deterministic projection of committed rows and can only ever shortcut work — correctness lives in the DB `UNIQUE` constraint.
 
 ## Layering rule
